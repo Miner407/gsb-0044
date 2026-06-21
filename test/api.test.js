@@ -65,6 +65,12 @@ function testAsync(name, fn) {
     });
 }
 
+function addDays(days) {
+  const date = new Date();
+  date.setDate(date.getDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
 console.log('========================================');
 console.log('  风险跟踪平台接口验证脚本');
 console.log('========================================');
@@ -430,7 +436,8 @@ async function runTests() {
     const res = await request('POST', '/risks/' + riskId + '/review', {
       reviewer: '复核人A',
       result: 'returned',
-      remark: '整改不彻底，需重新整改'
+      remark: '整改不彻底，需重新整改',
+      missing_evidence_reason: '缺少整改前后对比照片'
     });
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.data.status, 'rectifying', '退回后应为整改中');
@@ -561,7 +568,372 @@ async function runTests() {
     assert.ok(res.data.ownerStats.length > 0, '应有责任人统计');
   });
   
+  console.log('\n🚨 风险升级规则测试');
+  
+  let redRiskId = null;
+  let escalationId = null;
+  
+  await testAsync('获取升级规则', async () => {
+    const res = await request('GET', '/escalation-rules');
+    assert.strictEqual(res.status, 200);
+    assert.ok(Array.isArray(res.data));
+    assert.ok(res.data.length >= 1);
+    assert.strictEqual(res.data[0].rule_name, '默认升级规则');
+  });
+  
+  await testAsync('更新升级规则', async () => {
+    const res = await request('PUT', '/escalation-rules/1', {
+      rule_name: '默认升级规则',
+      risk_colors: 'red,orange',
+      overdue_days: 3,
+      delay_count: 1,
+      enabled: 1
+    });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.data.overdue_days, 3);
+    assert.strictEqual(res.data.delay_count, 1);
+  });
+  
+  await testAsync('创建红色风险用于升级测试', async () => {
+    const res = await request('POST', '/risks', {
+      project_id: projectId,
+      title: '升级测试-红色高风险',
+      probability: 5,
+      impact_level: 5,
+      owner: '升级测试员',
+      deadline: addDays(-10)
+    });
+    assert.strictEqual(res.status, 201);
+    assert.strictEqual(res.data.risk_color, 'red');
+    redRiskId = res.data.id;
+  });
+  
+  await testAsync('检查风险是否需要升级', async () => {
+    const res = await request('GET', '/risks/' + redRiskId + '/check-escalation');
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.data.needsEscalation, true);
+    assert.ok(res.data.reasons.includes('risk_color'));
+    assert.ok(res.data.reasons.includes('overdue'));
+  });
+  
+  await testAsync('手动升级风险', async () => {
+    const res = await request('POST', '/risks/' + redRiskId + '/escalate', {
+      escalation_reason: 'risk_color,overdue',
+      escalation_reason_detail: '红色高风险且已逾期10天',
+      handler: '升级处理人'
+    });
+    assert.strictEqual(res.status, 201);
+    assert.ok(res.data.id);
+    escalationId = res.data.id;
+  });
+  
+  await testAsync('获取风险升级记录', async () => {
+    const res = await request('GET', '/risks/' + redRiskId + '/escalations');
+    assert.strictEqual(res.status, 200);
+    assert.ok(Array.isArray(res.data));
+    assert.ok(res.data.length >= 1);
+  });
+  
+  await testAsync('查询需升级风险列表', async () => {
+    const res = await request('GET', '/escalated-risks');
+    assert.strictEqual(res.status, 200);
+    assert.ok(Array.isArray(res.data));
+    assert.ok(res.data.length >= 1);
+    const redRisk = res.data.find(r => r.id === redRiskId);
+    assert.ok(redRisk, '红色风险应在升级列表中');
+    assert.strictEqual(redRisk.needs_escalation, 1);
+  });
+  
+  await testAsync('自动升级判断', async () => {
+    const res = await request('POST', '/risks/' + redRiskId + '/auto-escalate');
+    assert.strictEqual(res.status, 201);
+    assert.strictEqual(res.data.escalated, true);
+    assert.ok(res.data.record);
+  });
+  
+  console.log('\n📎 整改证据模块测试');
+  
+  let evidenceId = null;
+  let evidenceMeasureId = null;
+  
+  await testAsync('为风险添加整改措施', async () => {
+    const res = await request('POST', '/risks/' + redRiskId + '/measures', {
+      content: '证据测试整改措施',
+      owner: '证据测试员'
+    });
+    assert.strictEqual(res.status, 201);
+    evidenceMeasureId = res.data.id;
+  });
+  
+  await testAsync('登记整改证据（关联措施）', async () => {
+    const res = await request('POST', '/risks/' + redRiskId + '/evidence', {
+      measure_id: evidenceMeasureId,
+      evidence_type: 'link',
+      evidence_url: 'https://example.com/evidence1.pdf',
+      description: '整改完成后的截图证明',
+      submitter: '证据提交人'
+    });
+    assert.strictEqual(res.status, 201);
+    assert.ok(res.data.id);
+    evidenceId = res.data.id;
+    assert.strictEqual(res.data.evidence_url, 'https://example.com/evidence1.pdf');
+  });
+  
+  await testAsync('登记第二条整改证据', async () => {
+    const res = await request('POST', '/risks/' + redRiskId + '/evidence', {
+      evidence_type: 'document',
+      description: '线下签字确认的整改完成报告',
+      submitter: '证据提交人'
+    });
+    assert.strictEqual(res.status, 201);
+  });
+  
+  await testAsync('获取风险证据列表', async () => {
+    const res = await request('GET', '/risks/' + redRiskId + '/evidence');
+    assert.strictEqual(res.status, 200);
+    assert.ok(Array.isArray(res.data));
+    assert.strictEqual(res.data.length, 2);
+  });
+  
+  await testAsync('获取整改措施关联的证据', async () => {
+    const res = await request('GET', '/measures/' + evidenceMeasureId + '/evidence');
+    assert.strictEqual(res.status, 200);
+    assert.ok(Array.isArray(res.data));
+    assert.strictEqual(res.data.length, 1);
+    assert.strictEqual(res.data[0].id, evidenceId);
+  });
+  
+  await testAsync('获取复核页面（含证据清单）', async () => {
+    const res = await request('GET', '/risks/' + redRiskId + '/review-with-evidence');
+    assert.strictEqual(res.status, 200);
+    assert.ok(Array.isArray(res.data.evidence_list));
+    assert.ok(res.data.evidence_list.length >= 2);
+    assert.ok(Array.isArray(res.data.measures));
+  });
+  
+  console.log('\n📦 批量操作能力测试');
+  
+  let batchRisk1 = null;
+  let batchRisk2 = null;
+  let batchRisk3 = null;
+  
+  await testAsync('创建批量测试风险1', async () => {
+    const res = await request('POST', '/risks', {
+      project_id: projectId,
+      title: '批量测试风险1',
+      probability: 2,
+      impact_level: 2,
+      owner: '原责任人A',
+      deadline: addDays(30)
+    });
+    assert.strictEqual(res.status, 201);
+    batchRisk1 = res.data.id;
+  });
+  
+  await testAsync('创建批量测试风险2', async () => {
+    const res = await request('POST', '/risks', {
+      project_id: projectId,
+      title: '批量测试风险2',
+      probability: 2,
+      impact_level: 2,
+      owner: '原责任人A',
+      deadline: addDays(30)
+    });
+    assert.strictEqual(res.status, 201);
+    batchRisk2 = res.data.id;
+  });
+  
+  await testAsync('创建批量测试风险3', async () => {
+    const res = await request('POST', '/risks', {
+      project_id: projectId,
+      title: '批量测试风险3',
+      probability: 2,
+      impact_level: 2,
+      owner: '原责任人A',
+      deadline: addDays(30)
+    });
+    assert.strictEqual(res.status, 201);
+    batchRisk3 = res.data.id;
+  });
+  
+  await testAsync('批量变更责任人', async () => {
+    const res = await request('POST', '/batch/change-owner', {
+      risk_ids: [batchRisk1, batchRisk2, batchRisk3],
+      new_owner: '新责任人B',
+      operator: '批量管理员'
+    });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.data.total, 3);
+    assert.strictEqual(res.data.success_count, 3);
+    assert.strictEqual(res.data.failed_count, 0);
+  });
+  
+  await testAsync('验证批量变更责任人结果', async () => {
+    const res = await request('GET', '/risks?owner=' + encodeURIComponent('新责任人B'));
+    assert.strictEqual(res.status, 200);
+    assert.ok(res.data.length >= 3);
+    const riskIds = res.data.map(r => r.id);
+    assert.ok(riskIds.includes(batchRisk1));
+    assert.ok(riskIds.includes(batchRisk2));
+    assert.ok(riskIds.includes(batchRisk3));
+  });
+  
+  await testAsync('将风险转为整改中状态（为批量提交复核做准备）', async () => {
+    for (const id of [batchRisk1, batchRisk2]) {
+      await request('POST', '/risks/' + id + '/status', {
+        to_status: 'rectifying',
+        operator: '测试员'
+      });
+    }
+    const res = await request('GET', '/risks/' + batchRisk1);
+    assert.strictEqual(res.data.status, 'rectifying');
+  });
+  
+  await testAsync('批量提交复核', async () => {
+    const res = await request('POST', '/batch/submit-review', {
+      risk_ids: [batchRisk1, batchRisk2, batchRisk3],
+      operator: '批量管理员'
+    });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.data.total, 3);
+    assert.strictEqual(res.data.success_count, 2);
+    assert.strictEqual(res.data.failed_count, 1);
+  });
+  
+  await testAsync('验证批量提交复核结果', async () => {
+    const res1 = await request('GET', '/risks/' + batchRisk1);
+    assert.strictEqual(res1.data.status, 'reviewing');
+    const res2 = await request('GET', '/risks/' + batchRisk2);
+    assert.strictEqual(res2.data.status, 'reviewing');
+    const res3 = await request('GET', '/risks/' + batchRisk3);
+    assert.notStrictEqual(res3.data.status, 'reviewing');
+  });
+  
+  await testAsync('批量申请延期', async () => {
+    await request('POST', '/risks/' + batchRisk3 + '/status', {
+      to_status: 'rectifying',
+      operator: '测试员'
+    });
+    
+    const res = await request('POST', '/batch/apply-delay', {
+      risk_ids: [batchRisk3],
+      reason: '批量申请延期测试',
+      new_deadline: addDays(60),
+      applicant: '批量申请人'
+    });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.data.total, 1);
+    assert.strictEqual(res.data.success_count, 1);
+  });
+  
+  await testAsync('批量自动升级检查', async () => {
+    const res = await request('POST', '/batch/auto-escalate', {
+      risk_ids: [redRiskId, batchRisk1],
+      handler: '批量升级处理人'
+    });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.data.total, 2);
+    assert.ok(res.data.escalated_count >= 1);
+  });
+  
+  console.log('\n✅ 证据驱动复核退回测试');
+  
+  let reviewTestRiskId = null;
+  
+  await testAsync('创建复核测试风险', async () => {
+    const res = await request('POST', '/risks', {
+      project_id: projectId,
+      title: '证据复核测试风险',
+      probability: 2,
+      impact_level: 3,
+      owner: '复核测试员',
+      deadline: addDays(30)
+    });
+    assert.strictEqual(res.status, 201);
+    reviewTestRiskId = res.data.id;
+    
+    await request('POST', '/risks/' + reviewTestRiskId + '/status', {
+      to_status: 'rectifying',
+      operator: '测试员'
+    });
+    await request('POST', '/risks/' + reviewTestRiskId + '/status', {
+      to_status: 'reviewing',
+      operator: '测试员'
+    });
+  });
+  
+  await testAsync('复核退回必须填写缺失证据原因', async () => {
+    const res = await request('POST', '/risks/' + reviewTestRiskId + '/review', {
+      reviewer: '复核人',
+      result: 'returned',
+      remark: '整改不合格'
+    });
+    assert.strictEqual(res.status, 400);
+    assert.ok(res.data.error.includes('缺失证据原因'));
+  });
+  
+  await testAsync('复核退回（填写缺失证据原因）', async () => {
+    const res = await request('POST', '/risks/' + reviewTestRiskId + '/review', {
+      reviewer: '复核人',
+      result: 'returned',
+      remark: '整改不彻底',
+      missing_evidence_reason: '缺少整改前后对比照片、缺少测试报告'
+    });
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.data.status, 'rectifying');
+    assert.ok(res.data.evidence_count !== undefined);
+  });
+  
+  await testAsync('复核记录包含缺失证据原因', async () => {
+    const res = await request('GET', '/risks/' + reviewTestRiskId + '/reviews');
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.data[0].result, 'returned');
+    assert.strictEqual(res.data[0].missing_evidence_reason, '缺少整改前后对比照片、缺少测试报告');
+  });
+  
+  console.log('\n📊 增强统计看板测试');
+  
+  await testAsync('获取统计数据（全量）', async () => {
+    const res = await request('GET', '/statistics/dashboard');
+    assert.strictEqual(res.status, 200);
+    assert.ok(typeof res.data.escalatedCount === 'number');
+    assert.ok(typeof res.data.avgRectificationPeriod === 'number');
+    assert.ok(typeof res.data.delayPassRate === 'number');
+    assert.ok(typeof res.data.reviewReturnRate === 'number');
+    assert.ok(res.data.escalatedCount > 0, '应有升级风险数量');
+  });
+  
+  await testAsync('按项目筛选统计数据', async () => {
+    const res = await request('GET', '/statistics/dashboard?project_id=' + projectId);
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(String(res.data.filter.project_id), String(projectId));
+    assert.ok(res.data.totalRisks > 0, '指定项目应有风险');
+    assert.ok(typeof res.data.escalatedCount === 'number');
+    assert.ok(typeof res.data.avgRectificationPeriod === 'number');
+  });
+  
+  await testAsync('项目统计包含升级风险数量', async () => {
+    const res = await request('GET', '/statistics/dashboard');
+    const projectStat = res.data.projectStats.find(p => p.id === projectId);
+    assert.ok(projectStat, '应找到测试项目统计');
+    assert.ok(typeof projectStat.escalated_risks === 'number');
+    assert.ok(projectStat.escalated_risks > 0, '项目应有升级风险');
+  });
+  
+  await testAsync('责任人统计包含升级风险数量', async () => {
+    const res = await request('GET', '/statistics/dashboard?project_id=' + projectId);
+    assert.ok(res.data.ownerStats.length > 0);
+    res.data.ownerStats.forEach(os => {
+      assert.ok(typeof os.escalated === 'number');
+    });
+  });
+  
   console.log('\n🧹 删除操作测试');
+  
+  await testAsync('删除证据', async () => {
+    const res = await request('DELETE', '/evidence/' + evidenceId);
+    assert.strictEqual(res.status, 200);
+  });
   
   await testAsync('删除整改措施', async () => {
     const res = await request('DELETE', '/measures/' + measureId);

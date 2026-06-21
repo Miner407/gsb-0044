@@ -38,6 +38,8 @@ function initDatabase() {
           owner TEXT,
           status TEXT NOT NULL DEFAULT 'identified',
           deadline TEXT,
+          needs_escalation INTEGER NOT NULL DEFAULT 0,
+          escalation_count INTEGER NOT NULL DEFAULT 0,
           created_at TEXT DEFAULT (datetime('now', 'localtime')),
           updated_at TEXT DEFAULT (datetime('now', 'localtime')),
           FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -94,14 +96,56 @@ function initDatabase() {
           reviewer TEXT,
           result TEXT NOT NULL,
           remark TEXT,
+          missing_evidence_reason TEXT,
           created_at TEXT DEFAULT (datetime('now', 'localtime')),
           FOREIGN KEY (risk_id) REFERENCES risks(id) ON DELETE CASCADE
+        )
+      `);
+      
+      db.run(`
+        CREATE TABLE IF NOT EXISTS escalation_records (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          risk_id INTEGER NOT NULL,
+          escalation_reason TEXT NOT NULL,
+          escalation_reason_detail TEXT,
+          handler TEXT,
+          created_at TEXT DEFAULT (datetime('now', 'localtime')),
+          FOREIGN KEY (risk_id) REFERENCES risks(id) ON DELETE CASCADE
+        )
+      `);
+      
+      db.run(`
+        CREATE TABLE IF NOT EXISTS evidence_records (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          risk_id INTEGER NOT NULL,
+          measure_id INTEGER,
+          evidence_type TEXT NOT NULL DEFAULT 'link',
+          evidence_url TEXT,
+          description TEXT,
+          submitter TEXT,
+          created_at TEXT DEFAULT (datetime('now', 'localtime')),
+          FOREIGN KEY (risk_id) REFERENCES risks(id) ON DELETE CASCADE,
+          FOREIGN KEY (measure_id) REFERENCES rectification_measures(id) ON DELETE SET NULL
+        )
+      `);
+      
+      db.run(`
+        CREATE TABLE IF NOT EXISTS escalation_rules (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          rule_name TEXT NOT NULL,
+          risk_colors TEXT,
+          overdue_days INTEGER,
+          delay_count INTEGER,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT DEFAULT (datetime('now', 'localtime'))
         )
       `, (err) => {
         if (err) reject(err);
         else {
-          console.log('数据库初始化完成');
-          resolve();
+          db.run(`INSERT OR IGNORE INTO escalation_rules (id, rule_name, risk_colors, overdue_days, delay_count) VALUES (1, '默认升级规则', 'red,orange', 7, 2)`, () => {
+            console.log('数据库初始化完成');
+            resolve();
+          });
         }
       });
     });
@@ -157,6 +201,74 @@ function addStatusLog(riskId, fromStatus, toStatus, operator, remark) {
   );
 }
 
+async function checkEscalationNeed(riskId) {
+  const risk = await get('SELECT * FROM risks WHERE id = ?', [riskId]);
+  if (!risk || risk.status === 'closed') return { needsEscalation: false };
+
+  const rule = await get('SELECT * FROM escalation_rules WHERE enabled = 1 ORDER BY id LIMIT 1');
+  if (!rule) return { needsEscalation: false };
+
+  const reasons = [];
+  const details = [];
+
+  if (rule.risk_colors) {
+    const colors = rule.risk_colors.split(',');
+    if (colors.includes(risk.risk_color)) {
+      reasons.push('risk_color');
+      details.push(`风险颜色为${risk.risk_color === 'red' ? '红色' : '橙色'}高风险`);
+    }
+  }
+
+  if (rule.overdue_days && risk.deadline && risk.status !== 'closed') {
+    const now = new Date();
+    const deadline = new Date(risk.deadline);
+    const diffTime = now - deadline;
+    const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+    if (diffDays >= rule.overdue_days) {
+      reasons.push('overdue');
+      details.push(`已逾期${diffDays}天，超过阈值${rule.overdue_days}天`);
+    }
+  }
+
+  if (rule.delay_count) {
+    const delayCount = await get(
+      'SELECT COUNT(*) as count FROM delay_applications WHERE risk_id = ? AND status = ?',
+      [riskId, 'approved']
+    );
+    if (delayCount.count >= rule.delay_count) {
+      reasons.push('delay_count');
+      details.push(`已延期${delayCount.count}次，超过阈值${rule.delay_count}次`);
+    }
+  }
+
+  return {
+    needsEscalation: reasons.length > 0,
+    reasons,
+    reasonText: details.join('；'),
+    rule
+  };
+}
+
+async function createEscalationRecord(riskId, reason, reasonDetail, handler) {
+  const result = await run(
+    'INSERT INTO escalation_records (risk_id, escalation_reason, escalation_reason_detail, handler) VALUES (?, ?, ?, ?)',
+    [riskId, reason, reasonDetail || '', handler || '']
+  );
+  
+  await run(
+    'UPDATE risks SET needs_escalation = 1, escalation_count = escalation_count + 1, updated_at = datetime(\'now\', \'localtime\') WHERE id = ?',
+    [riskId]
+  );
+  
+  return result;
+}
+
+function addDays(dateStr, days) {
+  const date = new Date(dateStr);
+  date.setDate(date.getDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
 module.exports = {
   db,
   initDatabase,
@@ -164,5 +276,8 @@ module.exports = {
   run,
   get,
   all,
-  addStatusLog
+  addStatusLog,
+  checkEscalationNeed,
+  createEscalationRecord,
+  addDays
 };
